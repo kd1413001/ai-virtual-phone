@@ -78,6 +78,7 @@ import { DEFAULT_CHECKPHONE_BILINGUAL_PROMPT, resolveBilingualPrompt } from "./b
 import { loadCheckPhoneSettings } from "./checkphone-settings";
 import { prepareShortTermContext } from "./short-term-assembler";
 import { loadPhoneSnapshot } from "./checkphone-storage";
+import { formatCharacterRelationsForPrompt } from "./character-world-storage";
 
 function buildCheckPhoneBilingualInstruction(enabled: boolean, customPrompt?: string): string {
   const prompt = resolveBilingualPrompt(enabled, customPrompt, DEFAULT_CHECKPHONE_BILINGUAL_PROMPT);
@@ -113,6 +114,38 @@ function resolveCheckPhoneConfigs(characterId: string): {
   return { apiConfig, preset, worldBooks, regexes };
 }
 
+// 查手机侧直接注入「人物关系」：角色世界里建好的同世界角色与关系线会被模型看到，
+// 无需再把这些设定抄进世界书。预设若已通过 characterRelations 标记注入同一份文本，则不重复注入。
+function withCheckPhoneCharacterRelations(
+  payload: LLMMessage[],
+  characterId: string,
+  characterName: string,
+): LLMMessage[] {
+  const relations = formatCharacterRelationsForPrompt(characterId).trim();
+  if (!relations) return payload;
+  const alreadyInjected = payload.some((message) =>
+    typeof message.content === "string" && message.content.includes(relations),
+  );
+  if (alreadyInjected) return payload;
+  const instruction = [
+    "<checkphone_character_relations>",
+    relations,
+    "",
+    `以上是与${characterName}有既定人物关系的角色。生成这部手机里的联系人、私聊/群聊会话、朋友圈动态与评论时，优先使用这些既有角色，保持关系和称呼一致，不要另造身份相同的新 NPC 顶替；`,
+    "若当前 APP 的生成规则要求该页面使用平台陌生网友（例如小红书、抖音的私信/消息页），以该 APP 的规则为准。",
+    "</checkphone_character_relations>",
+  ].join("\n");
+  // 尽量并入首条 system 消息，避免出现两条连续 system 消息（部分渠道不接受）
+  const first = payload[0];
+  if (first && first.role === "system" && typeof first.content === "string") {
+    return [
+      { ...first, content: `${instruction}\n\n${first.content}` },
+      ...payload.slice(1),
+    ];
+  }
+  return [{ role: "system", content: instruction }, ...payload];
+}
+
 async function buildCheckPhoneManifestMessages(
   characterId: string,
   preset: PresetConfig | null,
@@ -135,7 +168,7 @@ async function buildCheckPhoneManifestMessages(
     retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => null),
   ]);
 
-  return assemblePromptPayload({
+  const messages = assemblePromptPayload({
     character,
     history: [],
     preset,
@@ -155,6 +188,7 @@ async function buildCheckPhoneManifestMessages(
       settings.bilingualTranslationPrompt,
     ),
   });
+  return withCheckPhoneCharacterRelations(messages, characterId, character.name ?? "");
 }
 
 const CHECKPHONE_COMMON_TEXT_FIELD_KEYS = [
@@ -1192,7 +1226,7 @@ async function buildCheckPhoneAppMessages(
     retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => null),
   ]);
 
-  return assemblePromptPayload({
+  const messages = assemblePromptPayload({
     character,
     history: [],
     preset,
@@ -1216,6 +1250,7 @@ async function buildCheckPhoneAppMessages(
       settings.bilingualTranslationPrompt,
     ),
   });
+  return withCheckPhoneCharacterRelations(messages, characterId, character.name ?? "");
 }
 
 function normalizeNotesPayload(payload: unknown): CheckPhoneNotesPayload | null {
